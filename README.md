@@ -152,13 +152,64 @@ next one. A command sent while the relay is down is lost and gets no answer, so 
 waits for the answer a timeout. Don't publish commands with retain: the relay ignores a retained
 command after a reconnect.
 
+Each command calls the library method of the same name (follow the link for the details). A
+command and its arguments are checked before anything is sent: an unknown argument or a wrong type
+gets an `error` answer. Setting a smart-charging profile on switches the other one off; the settings
+topic shows the new state soon after.
+
 | Command | Arguments | Effect |
 |---|---|---|
-| `set_card` | `uid`: a card's UID, or `null` for no card | sets the plug-and-charge card; refused unless the charge point is available |
+| `set_card` | `uid`: a card's UID, or `null` for no card | sets the plug-and-charge card ([`set_plug_and_charge_charge_card`](#set_plug_and_charge_charge_card)); refused unless the charge point is available |
+| `set_delayed_charging` | `enabled`: `true` or `false` | [`set_delayed_charging`](#set_delayed_charging) |
+| `set_delayed_charging_schedule` | `start_time`, `end_time`: `"HH:MM"`; `days`: a list of day numbers (1 is Monday) or names | [`set_delayed_charging_schedule`](#set_delayed_charging_schedule) |
+| `set_price_based_charging` | `enabled`: `true` or `false` | [`set_price_based_charging`](#set_price_based_charging) |
+| `set_price_based_charging_settings` | `expected_departure_time`: `"HH:MM"`; `expected_kwh`, `minimum_kwh`: numbers | [`set_price_based_charging_settings`](#set_price_based_charging_settings) |
+| `set_capacity_tariff` | `enabled`: `true` or `false`; `max_kwh`: 0.01 to 80, only when enabling | [`set_capacity_tariff`](#set_capacity_tariff) |
+
+These commands interrupt a session or cannot be undone, so they only run when you allow them with
+`--allow-commands` (comma-separated, such as `BLUECURRENT_ALLOW_COMMANDS=boost,reboot`), and only
+with an `id`:
+
+| Command | Arguments | Effect |
+|---|---|---|
+| `set_status` | `enabled`: `true` or `false`; `socket_id`: optional on a single-socket charge point | makes a socket available or unavailable ([`set_status`](#set_status)) |
+| `boost` | | charges now, overriding the active profile for this session only; this cannot be undone ([`boost`](#boost)) |
+| `reboot` | | [`reboot`](#reboot) |
+| `soft_reset` | | [`soft_reset`](#soft_reset) |
+| `unlock_connector` | `socket_id`: optional on a single-socket charge point | [`unlock_connector`](#unlock_connector) |
+
+At QoS 1 the broker may deliver a command twice. The relay remembers each `id` for ten minutes:
+the same command with an `id` it has seen is not run again, and it sends the first answer again
+instead. A different command with that `id` gets an error, so give every command a new `id`. The relay forgets the ids when it restarts.
 
 ```shell
 mosquitto_pub -h broker.example.com -t bluecurrent/command \
   -m '{"command": "set_card", "evse_id": "BCU123456", "uid": null, "id": "1"}'
+```
+
+In Home Assistant, a script can send a command and wait for its answer:
+
+```yaml
+script:
+  price_based_charging_on:
+    sequence:
+      - variables:
+          command_id: "price-{{ now().timestamp() }}"  # a string: Home Assistant makes a bare number a float
+      - action: mqtt.publish
+        data:
+          topic: bluecurrent/command
+          payload: >-
+            {{ {"command": "set_price_based_charging", "evse_id": "BCU123456",
+                "enabled": true, "id": command_id} | to_json }}
+      - wait_for_trigger:
+          - trigger: mqtt
+            topic: bluecurrent/command/ack
+            value_template: "{{ value_json.id }}"
+            payload: "{{ command_id }}"
+        timeout: "00:02:30"
+        continue_on_timeout: false
+      - condition: template
+        value_template: "{{ wait.trigger.payload_json.status == 'ok' }}"
 ```
 
 Anyone who can publish to `bluecurrent/command` can change your charge point, so limit that with

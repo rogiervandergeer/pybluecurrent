@@ -24,6 +24,7 @@ class Settings:
     transaction_lookback_days: int = 28
     transaction_rescan_days: int = 2
     transaction_state_file: Path | None = None
+    allow_commands: str = ""  # comma-separated: the opt-in commands that may run
 
     # Not on the command line.
     heartbeat_interval: float = 60.0
