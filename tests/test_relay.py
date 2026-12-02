@@ -24,7 +24,7 @@ from pybluecurrent import BlueCurrentClient
 from pybluecurrent.cli import app
 from pybluecurrent.cli.relay import relay as relay_command
 from pybluecurrent.exceptions import ConnectionLost
-from pybluecurrent.relay.commands import run_command
+from pybluecurrent.relay.commands import ANSWER_TTL, OPT_IN, run_command
 from pybluecurrent.relay.relay import _Relay, _serve, _with_duration, run
 from pybluecurrent.relay.serialize import encode
 from pybluecurrent.relay.settings import Settings
@@ -596,6 +596,218 @@ class TestCommands:
         await _stop(task)
 
 
+PROFILES_OFF = {"delayed_charging": {"value": False}, "price_based_charging": {"value": False}}
+SCHEDULE = {"command": "set_delayed_charging_schedule", "start_time": "23:00", "end_time": "7:00"}
+
+
+class TestSmartChargingCommands:
+    @mark.parametrize(
+        "request_, path, body",
+        [
+            (
+                {"command": "set_delayed_charging", "enabled": True},
+                "setdelayedcharging",
+                {"evse_id": EVSE_ID, "value": True},
+            ),
+            (
+                {**SCHEDULE, "days": ["mo", 2]},
+                "savescheduledelayedcharging",
+                {"evse_id": EVSE_ID, "start_time": "23:00", "end_time": "07:00", "days": "[1,2]"},
+            ),
+            (
+                {"command": "set_price_based_charging", "enabled": False},
+                "setpricebasedcharging",
+                {"evse_id": EVSE_ID, "value": False},
+            ),
+            (
+                {
+                    "command": "set_price_based_charging_settings",
+                    "expected_departure_time": "07:30",
+                    "expected_kwh": 20,
+                    "minimum_kwh": 2.5,
+                },
+                "setpricebasedsettings",
+                {"evse_id": EVSE_ID, "expected_departure_time": "07:30", "expected_kwh": 20, "minimum_kwh": 2.5},
+            ),
+            (
+                {"command": "set_capacity_tariff", "enabled": True, "max_kwh": 4.5},
+                "setcapacitytariff",
+                {"evse_id": EVSE_ID, "value": True, "capacitytariffmaxkwh": 4.5},
+            ),
+            (  # socket_id is part of any request, whether the command uses it or not
+                {"command": "set_capacity_tariff", "enabled": False, "socket_id": None},
+                "setcapacitytariff",
+                {"evse_id": EVSE_ID, "value": False},
+            ),
+        ],
+    )
+    async def test_calls_the_backend(
+        self, offline_client: BlueCurrentClient, fake_rest: FakeRest, request_: dict, path: str, body: dict
+    ):
+        answer = await run_command(offline_client, dumps({**request_, "evse_id": EVSE_ID}))
+        assert answer["status"] == "ok"
+        assert (fake_rest.last_path, fake_rest.last_body) == (path, body)
+
+    @mark.parametrize(
+        "request_, error",
+        [
+            ({"command": "set_delayed_charging"}, "enabled must be true or false"),
+            ({"command": "set_delayed_charging", "enabled": "yes"}, "enabled must be true or false"),
+            ({"command": "set_delayed_charging", "enable": True, "enabled": True}, "Unknown argument"),
+            ({**SCHEDULE, "start_time": 23, "days": [1]}, "start_time"),
+            ({**SCHEDULE, "days": "mo"}, "days"),
+            ({**SCHEDULE, "days": [True]}, "days"),
+            (  # the library reads the day names, and refuses one it does not know
+                {**SCHEDULE, "days": ["x"]},
+                "Weekday",
+            ),
+            (
+                {
+                    "command": "set_price_based_charging_settings",
+                    "expected_departure_time": "07:30",
+                    "expected_kwh": "20",
+                    "minimum_kwh": 2,
+                },
+                "expected_kwh must be a number",
+            ),
+            ({"command": "set_capacity_tariff", "enabled": True, "max_kwh": True}, "max_kwh must be a number"),
+            ({"command": "set_capacity_tariff", "enabled": True, "max_kwh": float("nan")}, "max_kwh must be a number"),
+            ({"command": "set_capacity_tariff", "enabled": True}, "max_kwh is required"),
+        ],
+    )
+    async def test_a_bad_request_is_an_error_and_sends_nothing(
+        self, offline_client: BlueCurrentClient, fake_rest: FakeRest, request_: dict, error: str
+    ):
+        answer = await run_command(offline_client, dumps({**request_, "evse_id": EVSE_ID, "id": "x"}))
+        assert answer["status"] == "error" and error in answer["error"], answer
+        assert fake_rest.requests == []
+
+    async def test_a_backend_failure_is_named(self, offline_client: BlueCurrentClient, fake_rest: FakeRest):
+        fake_rest.on("setdelayedcharging", {"object": "ERROR", "error": 42, "message": "nope"}, 400)
+        request = {"command": "set_delayed_charging", "evse_id": EVSE_ID, "enabled": True}
+        answer = await run_command(offline_client, dumps(request))
+        assert answer["status"] == "error" and answer["error"].startswith("BlueCurrentException: ")
+
+    async def test_an_id_must_be_a_string(self, offline_client: BlueCurrentClient, fake_rest: FakeRest):
+        request = {"command": "set_delayed_charging", "evse_id": EVSE_ID, "enabled": True, "id": 5}
+        answer = await run_command(offline_client, dumps(request))
+        assert answer["status"] == "error" and "id" in answer["error"] and answer["id"] == 5
+        assert fake_rest.requests == []
+
+
+class TestOptInCommands:
+    async def test_runs_only_when_allowed(
+        self, offline_client: BlueCurrentClient, fake_socket: FakeSocket, fake_rest: FakeRest
+    ):
+        delayed = {**PROFILES_OFF, "delayed_charging": {"value": True}}
+        fake_socket.on("GET_CH_SETTINGS", {"object": "CH_SETTINGS", "data": delayed})
+        request = dumps({"command": "boost", "evse_id": EVSE_ID, "id": "b1"})
+        answer = await run_command(offline_client, request)
+        assert answer["status"] == "error" and "--allow-commands boost" in answer["error"]
+        assert fake_rest.requests == [] and all(m.get("command") != "GET_CH_SETTINGS" for m in fake_socket.sent)
+
+        answer = await run_command(offline_client, request, allowed=frozenset({"boost"}))
+        assert answer["status"] == "ok"
+        assert fake_rest.last_path == "overridedelayedchargingtimeout"
+
+    async def test_needs_an_id(self, offline_client: BlueCurrentClient, fake_rest: FakeRest):
+        request = dumps({"command": "unlock_connector", "evse_id": EVSE_ID})
+        answer = await run_command(offline_client, request, allowed=frozenset({"unlock_connector"}))
+        assert answer["status"] == "error" and "needs an id" in answer["error"]
+        assert fake_rest.requests == []
+
+    async def test_unlocks_the_socket(
+        self, offline_client: BlueCurrentClient, fake_socket: FakeSocket, fake_rest: FakeRest
+    ):
+        fake_socket.on("GET_CHARGE_POINTS", load_fixture("charge_points"))
+        request = dumps({"command": "unlock_connector", "evse_id": EVSE_ID, "socket_id": 1, "id": "u1"})
+        answer = await run_command(offline_client, request, allowed=frozenset({"unlock_connector"}))
+        assert answer["status"] == "ok"
+        assert fake_rest.last_path == "unlockconnector" and fake_rest.last_body["socket_id"] == 1
+
+    async def test_boost_without_a_profile_is_an_error(
+        self, offline_client: BlueCurrentClient, fake_socket: FakeSocket, fake_rest: FakeRest
+    ):
+        fake_socket.on("GET_CH_SETTINGS", {"object": "CH_SETTINGS", "data": PROFILES_OFF})
+        request = dumps({"command": "boost", "evse_id": EVSE_ID, "id": "b1"})
+        answer = await run_command(offline_client, request, allowed=OPT_IN)
+        assert answer["error"] == f"No active smart charging profile to boost for {EVSE_ID}."
+        assert fake_rest.requests == []
+
+    async def test_unlocking_a_portable_charge_point_is_named(
+        self, offline_client: BlueCurrentClient, fake_socket: FakeSocket, fake_rest: FakeRest
+    ):
+        frame = load_fixture("charge_points")
+        frame["data"][0].update(chargepoint_type="UMOVE", is_cable=False)
+        fake_socket.on("GET_CHARGE_POINTS", frame)
+        request = dumps({"command": "unlock_connector", "evse_id": EVSE_ID, "id": "u1"})
+        answer = await run_command(offline_client, request, allowed=OPT_IN)
+        assert answer["error"] == "NotImplementedError: Unlocking a portable (UMOVE) charge point is not supported."
+        assert fake_rest.requests == []
+
+    async def test_a_failed_reboot_is_named(self, offline_client: BlueCurrentClient, fake_socket: FakeSocket):
+        fake_socket.on("REBOOT", {"object": "RECEIVED_REBOOT"})
+        request = dumps({"command": "reboot", "evse_id": EVSE_ID, "id": "r1"})
+        task = create_task(run_command(offline_client, request, allowed=frozenset({"reboot"})))
+        for _ in range(10):  # until it waits for the outcome, which a feed before then would miss
+            await sleep(0)
+        fake_socket.feed({"object": "STATUS_REBOOT", "success": False, "error": "TIMEOUT"})
+        answer = await task
+        assert answer["status"] == "error" and answer["error"].startswith("BlueCurrentException: ")
+
+
+class TestDuplicates:
+    async def test_a_command_delivered_twice_runs_once(
+        self, relay: _Relay, fake_rest: FakeRest, fake_mqtt: FakeMqtt, settings: Settings
+    ):
+        task = create_task(relay._follow_commands())
+        request = {"command": "set_delayed_charging", "evse_id": EVSE_ID, "enabled": True, "id": "d1"}
+        for _ in range(2):
+            fake_mqtt.feed(settings.command_topic, request)
+        await _wait_until(lambda: len(fake_mqtt.published(settings.ack_topic)) == 2)
+        await _stop(task)
+        assert len(fake_rest.requests) == 1
+        assert [ack.payload["status"] for ack in fake_mqtt.published(settings.ack_topic)] == ["ok", "ok"]
+        assert relay.refresh_settings.is_set()
+
+    async def test_without_an_id_it_runs_every_time(self, offline_client: BlueCurrentClient, fake_rest: FakeRest):
+        answers: dict = {}
+        request = dumps({"command": "set_delayed_charging", "evse_id": EVSE_ID, "enabled": True})
+        for _ in range(2):
+            assert (await run_command(offline_client, request, answers=answers))["status"] == "ok"
+        assert len(fake_rest.requests) == 2 and not answers
+
+    async def test_an_old_id_is_forgotten(self, offline_client: BlueCurrentClient, fake_rest: FakeRest, monkeypatch):
+        now = [0.0]
+        monkeypatch.setattr("pybluecurrent.relay.commands.monotonic", lambda: now[0])
+        answers: dict = {}
+        request = dumps({"command": "set_delayed_charging", "evse_id": EVSE_ID, "enabled": True, "id": "d1"})
+        await run_command(offline_client, request, answers=answers)
+        now[0] = ANSWER_TTL
+        await run_command(offline_client, request, answers=answers)
+        assert len(fake_rest.requests) == 1  # still remembered
+        now[0] = 2 * ANSWER_TTL + 1
+        await run_command(offline_client, request, answers=answers)
+        assert len(fake_rest.requests) == 2
+
+    async def test_another_command_with_a_used_id_is_refused(
+        self, offline_client: BlueCurrentClient, fake_rest: FakeRest
+    ):
+        answers: dict = {}
+        request = {"command": "set_delayed_charging", "evse_id": EVSE_ID, "enabled": True, "id": "d1"}
+        await run_command(offline_client, dumps(request), answers=answers)
+        answer = await run_command(offline_client, dumps({**request, "enabled": False}), answers=answers)
+        assert answer["status"] == "error" and "already used" in answer["error"]
+        assert len(fake_rest.requests) == 1
+        assert (await run_command(offline_client, dumps(request), answers=answers))["status"] == "ok"  # still the first
+
+    def test_the_relay_reads_the_allowed_commands(self, relay: _Relay, settings: Settings):
+        relay = _Relay(relay.client, replace(settings, allow_commands=" boost, reboot,"), TransactionStore())
+        assert relay.allowed == {"boost", "reboot"}
+        with raises(ValueError, match="rebot"):
+            _Relay(relay.client, replace(settings, allow_commands="rebot"), TransactionStore())
+
+
 class TestHeartbeat:
     # The last verdict, "down" included: a heartbeat that said "up" through an outage would lie.
     @mark.parametrize("status, error", [("up", None), ("down", "RequestTimeout")])
@@ -824,6 +1036,21 @@ class TestCli:
             return CliRunner().invoke(app, arguments, env={"BLUECURRENT_API_TOKEN": "token"}).exit_code
 
         assert exit_code(shortest) == 0 and exit_code(shortest - 1) == 2
+
+    def test_takes_only_opt_in_commands(self, monkeypatch):
+        started = []
+
+        async def no_relay(settings):
+            started.append(settings)
+
+        monkeypatch.setattr("pybluecurrent.relay.run", no_relay)
+
+        def exit_code(commands: str) -> int:
+            arguments = ["relay", "--allow-commands", commands]
+            return CliRunner().invoke(app, arguments, env={"BLUECURRENT_API_TOKEN": "token"}).exit_code
+
+        assert exit_code("boost,set_card") == 2 and not started  # set_card is always on
+        assert exit_code("boost, reboot") == 0 and started[0].allow_commands == "boost, reboot"
 
     def test_has_the_defaults_of_the_settings(self):
         # Both define them: the command line cannot import Settings before it knows the extra is there.

@@ -54,6 +54,13 @@ def relay(
             help="Where to remember published transactions across restarts.",
         ),
     ] = None,
+    allow_commands: Annotated[
+        str,
+        Option(
+            envvar="BLUECURRENT_ALLOW_COMMANDS",
+            help="Comma-separated opt-in commands to take: set_status, boost, reboot, soft_reset, unlock_connector.",
+        ),
+    ] = "",
     username: Annotated[str | None, Option(envvar="BLUECURRENT_USERNAME")] = None,
     password: Annotated[str | None, Option(envvar="BLUECURRENT_PASSWORD")] = None,
     api_token: Annotated[str | None, Option(envvar="BLUECURRENT_API_TOKEN")] = None,
@@ -62,8 +69,13 @@ def relay(
     """Publish charge point status, settings and grid current to MQTT, and take commands, until stopped."""
     try:
         from pybluecurrent.relay import Settings, run
+        from pybluecurrent.relay.commands import allowed_commands
     except ImportError as error:
         raise BadParameter(f"The relay needs its extra: pip install pybluecurrent[mqtt] ({error}).")
+    try:
+        allowed_commands(allow_commands)
+    except ValueError as error:
+        raise BadParameter(str(error), param_hint="--allow-commands")
     if api_token is None and (username is None or password is None):
         raise BadParameter("Set BLUECURRENT_USERNAME and BLUECURRENT_PASSWORD, or BLUECURRENT_API_TOKEN.")
 
@@ -87,6 +99,7 @@ def relay(
         transaction_lookback_days=transaction_lookback_days,
         transaction_rescan_days=transaction_rescan_days,
         transaction_state_file=transaction_state_file,
+        allow_commands=allow_commands,
     )
     try:
         run_async(run(settings))
