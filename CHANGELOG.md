@@ -5,6 +5,17 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project is pre-1.0: breaking changes may land in minor releases.
 
+## [Unreleased]
+
+### Added
+
+- More relay commands. The smart-charging setters run by default: `set_delayed_charging`, `set_delayed_charging_schedule`, `set_price_based_charging`, `set_price_based_charging_settings` and `set_capacity_tariff`. `set_status`, `boost`, `reboot`, `soft_reset` and `unlock_connector` run only when you allow them with `--allow-commands` (`BLUECURRENT_ALLOW_COMMANDS`), and only with an `id`. Every argument is checked before anything is sent.
+- The relay runs a command delivered twice only once: it remembers each `id` for ten minutes and sends the first answer again. A different command with a used `id` is refused.
+
+### Changed
+
+- A relay command now refuses an argument it does not know, and an `id` that is not a string. An error from the backend is named in the answer, such as `BlueCurrentException: …`.
+
 ## [0.5.0] - 2026-11-29
 
 ### Added

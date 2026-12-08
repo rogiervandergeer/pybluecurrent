@@ -15,7 +15,7 @@ from aiomqtt import MqttError, Will
 from pybluecurrent.client import BlueCurrentClient
 from pybluecurrent.exceptions import BlueCurrentException
 from pybluecurrent.models import ChargePoint, ChargePointStatus
-from pybluecurrent.relay.commands import run_command
+from pybluecurrent.relay.commands import allowed_commands, run_command
 from pybluecurrent.relay.serialize import encode, to_utc
 from pybluecurrent.relay.settings import Settings
 from pybluecurrent.relay.state import TransactionStore
@@ -174,6 +174,8 @@ class _Relay:
         self.refresh_settings = Event()
         self.sync_transactions = Event()
         self.unknown_messages: set[str] = set()
+        self.allowed = allowed_commands(settings.allow_commands)
+        self.answers: dict[str, tuple[float, dict[str, Any], dict[str, Any]]] = {}  # by id, for one delivered twice
 
     def start(self) -> list[Task]:
         tasks = [
@@ -384,7 +386,7 @@ class _Relay:
         async for message in self.mqtt.messages:
             if message.retain:
                 continue  # stored on the broker: stale, and it would run again on every reconnect
-            answer = await run_command(self.client, message.payload)
+            answer = await run_command(self.client, message.payload, self.allowed, self.answers)
             logger.info("Command %s for %s: %s", answer["command"], answer["evse_id"], answer["status"])
             await self.publish(self.settings.ack_topic, answer, retain=False)
             self.poll_statuses.set()  # so the status topic catches up now, not a poll later
