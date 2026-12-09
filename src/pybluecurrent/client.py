@@ -7,7 +7,7 @@ from datetime import date, time
 from json import JSONDecodeError, dumps, loads
 from logging import getLogger
 from random import uniform
-from typing import Any, AsyncGenerator, AsyncIterable, AsyncIterator, Iterable, cast
+from typing import Any, AsyncGenerator, AsyncIterable, Iterable, cast
 from uuid import uuid4
 
 from asyncio_multisubscriber_queue import MultisubscriberQueue
@@ -1274,7 +1274,7 @@ class BlueCurrentClient:
             raise ConnectionLost("The websocket connection was closed.") from exc
 
     @asynccontextmanager
-    async def _command(self, key: str) -> AsyncIterator[None]:
+    async def _command(self, key: str) -> AsyncGenerator[None, None]:
         # Serialise same-key calls so they can't consume each other's replies; different keys run
         # concurrently, so a slow command (e.g. soft_reset) doesn't block a quick read.
         async with self.locks[key]:
